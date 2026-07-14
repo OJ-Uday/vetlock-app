@@ -1,0 +1,79 @@
+name: vetlock
+
+# Fired by the vetlock GitHub App via `POST /repos/{owner}/{repo}/dispatches`
+# after it sees a `pull_request` webhook touching a lockfile. Never dispatch
+# this by hand — the App supplies client_payload.
+on:
+  repository_dispatch:
+    types: [vetlock-scan]
+
+permissions:
+  contents: read
+  pull-requests: write
+  checks: write
+
+jobs:
+  scan:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      # 1. Pull the client_payload fields we need into env. The App's dispatch
+      #    supplies all of these — never omit any; the /result POST at the end
+      #    requires scan_token specifically (the App issued it against a
+      #    specific check-run and won't accept /result without it).
+      - name: Parse client payload
+        run: |
+          echo "BASE_SHA=${{ github.event.client_payload.base_sha }}" >> "$GITHUB_ENV"
+          echo "HEAD_SHA=${{ github.event.client_payload.head_sha }}" >> "$GITHUB_ENV"
+          echo "SCAN_TOKEN=${{ github.event.client_payload.scan_token }}" >> "$GITHUB_ENV"
+      # 2. Checkout base state.
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.client_payload.base_sha }}
+          path: base
+      # 3. Stage whichever lockfile exists, keeping its extension.
+      - name: Stage base lockfile
+        run: |
+          for f in package-lock.json pnpm-lock.yaml yarn.lock; do
+            [ -f "base/$f" ] && cp "base/$f" "/tmp/base-$f" && echo "BASE_LOCKFILE=/tmp/base-$f" >> "$GITHUB_ENV" && break
+          done
+      # 4. Checkout head state.
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.client_payload.head_sha }}
+          path: head
+      # 5. Same-shape stage on the head side.
+      - name: Stage head lockfile
+        run: |
+          for f in package-lock.json pnpm-lock.yaml yarn.lock; do
+            [ -f "head/$f" ] && cp "head/$f" "/tmp/head-$f" && echo "HEAD_LOCKFILE=/tmp/head-$f" >> "$GITHUB_ENV" && break
+          done
+      # 6. vetlock needs a Node runtime.
+      - uses: actions/setup-node@v4
+        with: { node-version: 20 }
+      # 7. `|| true`: vetlock exits non-zero on WARN/BLOCK by design; we still
+      #    want the JSON it wrote before exiting.
+      - name: Run vetlock diff
+        run: npx --yes vetlock@latest diff "$BASE_LOCKFILE" "$HEAD_LOCKFILE" --json > /tmp/result.json || true
+      # 8. Pull verdict + top-5 findings out of the JSON via jq.
+      - name: Extract verdict and findings
+        run: |
+          echo "VERDICT=$(jq -r '.verdict // "UNKNOWN"' /tmp/result.json)" >> "$GITHUB_ENV"
+      # 9. Build the findings_summary OBJECT — the Worker's /result validator
+      #    requires it to be an object with `title` + `summary_markdown` (and
+      #    an optional `pr_comment_markdown`), not a flat string. jq assembles
+      #    the object so we don't have to escape newlines in bash.
+      - name: Compose findings summary + POST /result
+        run: |
+          FINDINGS_MD=$(jq -r '(.findings // [])[0:5][] | "- `\(.severity)` **\(.detector)** on `\(.package)` — \(.message)"' /tmp/result.json)
+          SUMMARY_JSON=$(jq -n \
+            --arg t "vetlock: ${VERDICT}" \
+            --arg s "$(printf '**vetlock verdict: %s**\n\n%s' "$VERDICT" "$FINDINGS_MD")" \
+            --arg pr "$(printf '**vetlock verdict: %s**\n\n%s\n\n_Full findings on the vetlock check-run above._' "$VERDICT" "$FINDINGS_MD")" \
+            '{ title: $t, summary_markdown: $s, pr_comment_markdown: $pr }')
+          BODY=$(jq -n --arg tok "$SCAN_TOKEN" --arg v "$VERDICT" --argjson sum "$SUMMARY_JSON" \
+                       '{ scan_token: $tok, verdict: $v, findings_summary: $sum }')
+          curl -sS -X POST https://app.vetlock.dev/result \
+            -H "content-type: application/json" \
+            -H "x-vetlock-ingest-secret: ${{ secrets.VETLOCK_INGEST_SECRET }}" \
+            -d "$BODY"

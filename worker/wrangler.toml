@@ -1,0 +1,16 @@
+name = "vetlock-app"
+main = "worker.js"
+compatibility_date = "2026-06-01"
+compatibility_flags = ["nodejs_compat"] # crypto.subtle etc.
+
+[vars]
+APP_NAME = "vetlock"
+
+# Secrets (never committed — set via `wrangler secret put <NAME>`):
+#   wrangler secret put GITHUB_APP_ID
+#   wrangler secret put GITHUB_APP_WEBHOOK_SECRET
+#   wrangler secret put GITHUB_APP_PRIVATE_KEY
+#   wrangler secret put RESULT_INGEST_SECRET
+
+# Future custom domain — uncomment once vetlock.dev is on this Cloudflare account.
+# routes = [ { pattern = "app.vetlock.dev/*", zone_name = "vetlock.dev" } ]

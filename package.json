@@ -1,0 +1,18 @@
+{
+  "name": "vetlock-app",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "vetlock hosted GitHub App: Cloudflare Worker webhook receiver + result ingest, App manifest, and consumer workflow template.",
+  "scripts": {
+    "dev": "cd worker && wrangler dev",
+    "deploy": "cd worker && wrangler deploy",
+    "test": "cd worker && wrangler dev --local &  sleep 3 && bash smoke/smoke.sh; kill %1",
+    "smoke": "bash smoke/smoke.sh"
+  },
+  "dependencies": {},
+  "devDependencies": {},
+  "engines": {
+    "node": ">=18"
+  }
+}
