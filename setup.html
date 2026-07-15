@@ -1,0 +1,128 @@
+<!DOCTYPE html>
+<html>
+<head>
+<meta charset="utf-8">
+<title>vetlock GitHub App — one-shot manifest register</title>
+<style>
+  body { font-family: system-ui, -apple-system, sans-serif; max-width: 720px; margin: 40px auto; padding: 20px; line-height: 1.5; }
+  h1 { font-size: 1.4rem; }
+  pre { background: #f4f4f4; padding: 12px; border-radius: 6px; overflow-x: auto; font-size: 0.85rem; }
+  code { background: #f4f4f4; padding: 2px 6px; border-radius: 3px; }
+  button { padding: 10px 20px; font-size: 1rem; background: #0969da; color: white; border: 0; border-radius: 6px; cursor: pointer; }
+  button:hover { background: #0757c2; }
+  .step { padding: 12px 16px; margin: 12px 0; border-left: 3px solid #0969da; background: #f6f8fa; }
+  .warn { border-left-color: #d97706; background: #fef3c7; }
+  #result { display: none; margin-top: 20px; padding: 16px; background: #dcfce7; border-radius: 6px; }
+  #result.err { background: #fee2e2; }
+</style>
+</head>
+<body>
+<h1>Register the vetlock GitHub App</h1>
+
+<div class="step">
+  <b>What this does:</b> POSTs the manifest to
+  <code>https://github.com/settings/apps/new?state=vetlock</code>.
+  GitHub asks you to confirm, then redirects back here with a
+  short-lived <code>code=…</code> parameter. This page then calls
+  <code>POST /app-manifests/{code}/conversions</code> to finalize
+  and shows you the App ID + generated webhook secret + private key.
+</div>
+
+<div class="step warn">
+  <b>Serve this file locally first.</b> Open a terminal and run:
+  <pre>cd ~/personal/vetlock-app && python3 -m http.server 4000</pre>
+  Then load <code>http://localhost:4000/setup.html</code> in your
+  browser (not the file:// URL — GitHub requires a real HTTP origin).
+</div>
+
+<form id="mform" action="https://github.com/settings/apps/new?state=vetlock" method="post">
+  <input type="hidden" name="manifest" id="manifest">
+  <button type="submit">Register “vetlock” with GitHub →</button>
+</form>
+
+<div id="result"></div>
+
+<script>
+// The manifest we want to register. Uses the current window origin as
+// the redirect_url so GitHub bounces the ?code=… back here. hook_attributes.url
+// stays as the real production endpoint (that gets patched later with wrangler).
+const manifest = {
+  name: "vetlock",
+  description: "Behavioral supply-chain diff for npm and PyPI. What does this dependency update DO now that it didn't before?",
+  url: "https://github.com/OJ-Uday/vetlock",
+  hook_attributes: {
+    // NOTE: leave a placeholder. After we get the App ID we can edit this in
+    // the App settings once the Worker is deployed at its *.workers.dev URL.
+    url: window.location.origin + "/webhook-placeholder",
+    active: false
+  },
+  redirect_url: window.location.origin + window.location.pathname,
+  setup_url: window.location.origin + "/setup-placeholder",
+  setup_on_update: true,
+  public: true,
+  default_events: ["pull_request"],
+  default_permissions: {
+    contents: "read",
+    pull_requests: "write",
+    checks: "write",
+    metadata: "read"
+  }
+};
+document.getElementById('manifest').value = JSON.stringify(manifest);
+
+// If we've been redirected back with ?code=... from GitHub, exchange it.
+const url = new URL(window.location.href);
+const code = url.searchParams.get('code');
+const state = url.searchParams.get('state');
+if (code) {
+  const result = document.getElementById('result');
+  result.style.display = 'block';
+  result.textContent = 'Exchanging code with GitHub for App credentials…';
+
+  // The conversion endpoint is unauthenticated — the code itself is the
+  // credential (single-use, 1 hour TTL). Response is a JSON blob with
+  // id, pem, webhook_secret, name, slug, etc.
+  fetch(`https://api.github.com/app-manifests/${encodeURIComponent(code)}/conversions`, {
+    method: 'POST',
+    headers: { 'Accept': 'application/vnd.github+json' }
+  }).then(r => r.json().then(body => ({ ok: r.ok, status: r.status, body })))
+    .then(({ ok, status, body }) => {
+      if (!ok) {
+        result.classList.add('err');
+        result.textContent = `Exchange failed (HTTP ${status}): ${JSON.stringify(body, null, 2)}`;
+        return;
+      }
+      // Success — display everything we need for wrangler.
+      result.innerHTML = `
+        <b>✓ App registered</b><br><br>
+        <b>App name / slug:</b> ${body.name} / ${body.slug}<br>
+        <b>App ID:</b> <code>${body.id}</code> — this is <code>GITHUB_APP_ID</code><br>
+        <b>Node ID:</b> ${body.node_id}<br>
+        <b>Owner:</b> ${body.owner.login}<br>
+        <b>Install URL:</b> <a href="${body.html_url}/installations/new" target="_blank">${body.html_url}/installations/new</a><br><br>
+
+        <b>Webhook secret</b> (for <code>wrangler secret put GITHUB_APP_WEBHOOK_SECRET</code>):
+        <pre style="user-select: all">${body.webhook_secret || '(none — generate one and set it in App settings)'}</pre>
+
+        <b>Private key PEM</b> (for <code>wrangler secret put GITHUB_APP_PRIVATE_KEY</code> — paste all lines including BEGIN/END):
+        <pre style="user-select: all">${body.pem}</pre>
+
+        <b>Next: paste these into wrangler + edit hook_attributes.url to your workers.dev URL after deploy.</b>
+      `;
+      // Also drop the full JSON into a downloadable blob for safe keeping.
+      const dl = document.createElement('a');
+      const blob = new Blob([JSON.stringify(body, null, 2)], { type: 'application/json' });
+      dl.href = URL.createObjectURL(blob);
+      dl.download = 'vetlock-app-credentials.json';
+      dl.textContent = 'Download full credentials JSON';
+      dl.style = 'display: inline-block; margin-top: 12px; padding: 8px 16px; background: #059669; color: white; border-radius: 6px; text-decoration: none;';
+      result.appendChild(dl);
+    })
+    .catch(err => {
+      result.classList.add('err');
+      result.textContent = `Exchange error: ${err.message}`;
+    });
+}
+</script>
+</body>
+</html>

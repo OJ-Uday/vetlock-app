@@ -6,11 +6,31 @@ compatibility_flags = ["nodejs_compat"] # crypto.subtle etc.
 [vars]
 APP_NAME = "vetlock"
 
+# HOSTED_SCANS KV namespace — cross-region-consistent store for hosted-scan
+# lifecycle state ({queued, done, failed}). caches.default was tried first
+# and doesn't work here: it's region-local, so POST /scan writing at one
+# edge PoP and POST /result-scan reading at another PoP see different data.
+# KV is globally replicated (~30-60s eventual consistency, which is well
+# under the 3-min polling window).
+[[kv_namespaces]]
+binding = "HOSTED_SCANS"
+id = "1102bf1a92b04b939985954a0b90e905"
+
 # Secrets (never committed — set via `wrangler secret put <NAME>`):
 #   wrangler secret put GITHUB_APP_ID
 #   wrangler secret put GITHUB_APP_WEBHOOK_SECRET
 #   wrangler secret put GITHUB_APP_PRIVATE_KEY
 #   wrangler secret put RESULT_INGEST_SECRET
+#
+# Hosted-scan API (POST /scan, GET /scan/:id, POST /result-scan):
+#   wrangler secret put HOSTED_SCAN_DISPATCH_TOKEN
+#     — fine-grained GH PAT with contents:write on OJ-Uday/vetlock-web-scans
+#       ONLY. Used to fire the repository_dispatch that kicks off a hosted
+#       scan on that repo.
+#   wrangler secret put HOSTED_SCAN_INGEST_SECRET
+#     — shared with the vetlock-web-scans GHA workflow; authenticates its
+#       POST /result-scan callback. Distinct from RESULT_INGEST_SECRET,
+#       which is for the App PR flow's /result endpoint.
 
 # Future custom domain — uncomment once vetlock.dev is on this Cloudflare account.
 # routes = [ { pattern = "app.vetlock.dev/*", zone_name = "vetlock.dev" } ]

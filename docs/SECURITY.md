@@ -159,6 +159,22 @@ side channel.
   every scan's outcome. If a customer deletes the check-run or the comment,
   there is no second copy anywhere in this system.
 
+### Hosted scan endpoints (POST /scan, GET /scan/:id, POST /result-scan)
+
+- `POST /scan` is the public "shape B" entry point — no GitHub App install
+  required — rate-limited to 5 requests / 60s / IP (`cf-connecting-ip`, own
+  bucket, separate from the webhook rate limiter's installation_id keying).
+- Lockfiles are capped at 500 KB each / 1 MB total body, then gzip+base64'd
+  before going into the `repository_dispatch` `client_payload` sent to
+  `vetlock-web-scans` (GitHub's 65 KB cap; the Worker enforces a 60 KB
+  margin and returns 413 if compression doesn't clear it).
+- `POST /result-scan` is authenticated with `HOSTED_SCAN_INGEST_SECRET`
+  (distinct from `RESULT_INGEST_SECRET`) and requires a pre-existing
+  `scan_id` cache entry minted by `/scan` — fails closed with 404 on any
+  scan_id we never dispatched.
+- `GET /scan/:id` only accepts ids matching `[a-f0-9-]{16,}`; anything else
+  is a 400 before any cache lookup.
+
 ## Secret rotation
 
 | Secret | Where it's used | Rotation procedure |

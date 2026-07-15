@@ -113,6 +113,12 @@ vetlock check.
 
 ## Deploy the CF Worker
 
+### Currently deployed
+
+- Live at: https://vetlock-app.oj-uday.workers.dev
+- Verified 2026-07-15 (end-of-session)
+- See [DEPLOYED.md](DEPLOYED.md) for the full snapshot + verification commands
+
 ```bash
 cd worker
 wrangler deploy
@@ -122,6 +128,27 @@ This assumes the required secrets (`GITHUB_APP_ID`, `GITHUB_APP_PRIVATE_KEY`,
 `GITHUB_APP_WEBHOOK_SECRET`, `RESULT_INGEST_SECRET`) are already set via
 `wrangler secret put <NAME>` — see the comments at the top of
 `worker/wrangler.toml` for the full list and how each one is used.
+
+## Hosted scan API
+
+A "shape B" alternative to installing the App: `POST` a lockfile pair
+directly and poll for the result. No install, no webhook, no check-run —
+just a scan_id and a verdict.
+
+```bash
+curl -X POST https://vetlock-app.oj-uday.workers.dev/scan \
+  -H 'content-type: application/json' \
+  -d '{"lockfile_before": "...", "lockfile_after": "...", "ecosystem": "npm"}'
+# → 202 { "scanId": "...", "statusUrl": "/scan/..." }
+
+curl https://vetlock-app.oj-uday.workers.dev/scan/<scanId>
+# → 202 { "stage": "queued", "elapsed_ms": 1234 }  (while running)
+# → 200 { "verdict": "CLEAN", "findings": [...], "elapsed_ms": 5678 }  (when done)
+```
+
+Same $0/mo architecture as the App flow above — the scan itself still runs
+on a GitHub Actions runner (this time on `vetlock-web-scans`, a repo we
+control), not on infrastructure we pay for by the minute.
 
 ## Cost curve
 

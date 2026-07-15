@@ -5,10 +5,13 @@
  * fetch, crypto.subtle, atob/btoa, TextEncoder/TextDecoder, caches.default.
  *
  * Routes:
- *   POST /webhook  — GitHub App webhook receiver (HMAC-verified)
- *   POST /result   — internal ingest called by the scan workflow
- *   GET  /health   — liveness check
- *   *    *          — 404
+ *   POST /webhook     — GitHub App webhook receiver (HMAC-verified)
+ *   POST /result      — internal ingest called by the scan workflow
+ *   POST /scan        — public hosted-scan entry point (no App install needed)
+ *   GET  /scan/:id    — poll a hosted scan's status/result
+ *   POST /result-scan — internal ingest called by the hosted-scan workflow
+ *   GET  /health      — liveness check
+ *   *    *             — 404
  */
 
 // ---------------------------------------------------------------------------
@@ -29,6 +32,25 @@ const TOKEN_CACHE_SAFETY_MARGIN_SECONDS = 5 * 60; // renew 5 min before real exp
 // spinning up. Once the token expires from cache the /result POST fails
 // closed — cross-tenant forgery via a stale token is not possible.
 const SCAN_TOKEN_TTL_SECONDS = 10 * 60;
+
+// --- Hosted-scan API (POST /scan, GET /scan/:id, POST /result-scan) ---
+// This is the "shape B" path: a public entry point that doesn't require a
+// GitHub App install. It dispatches to a workflow on a repo we control
+// (vetlock-web-scans) instead of the caller's own repo.
+const HOSTED_SCAN_DISPATCH_REPO_OWNER = 'OJ-Uday';
+const HOSTED_SCAN_DISPATCH_REPO_NAME = 'vetlock-web-scans';
+const HOSTED_SCAN_TTL_SECONDS = 24 * 60 * 60;
+const HOSTED_SCAN_RATE_LIMIT_PER_MINUTE = 5;
+const HOSTED_SCAN_RATE_LIMIT_WINDOW_SECONDS = 60;
+const HOSTED_SCAN_MAX_LOCKFILE_BYTES = 500 * 1024; // 500 KB per lockfile
+const HOSTED_SCAN_MAX_BODY_BYTES = 1024 * 1024; // 1 MB total request body
+// GitHub's repository_dispatch client_payload has a hard 65 KB cap. We
+// gzip+base64 each lockfile before it goes in, and still enforce our own
+// margin under that cap (60 KB) so headers/other payload fields never
+// push the real request over GitHub's limit.
+const HOSTED_SCAN_MAX_COMPRESSED_BYTES = 60 * 1024;
+const HOSTED_SCAN_VALID_VERDICTS = new Set(['BLOCK', 'WARN', 'INFO', 'CLEAN', 'FAILED']);
+const HOSTED_SCAN_ID_PATTERN = /^\/scan\/([a-f0-9-]{16,})$/i;
 
 const VERDICT_TO_CONCLUSION = {
   CLEAN: 'success',
@@ -107,6 +129,26 @@ async function cachePutJson(bucket, key, value, ttlSeconds) {
  */
 async function cacheDelete(bucket, key) {
   return caches.default.delete(cacheKeyRequest(bucket, key));
+}
+
+// ---------------------------------------------------------------------------
+// Hosted-scan KV helpers (globally consistent, unlike caches.default).
+// caches.default is region-local — the write at one PoP is invisible to a
+// reader at a different PoP. GHA runners in the US hit US PoPs; users in
+// other regions hit their own local PoP; the two would never see each
+// other's writes. KV is eventually consistent (~30-60s global replication)
+// which is well under the hosted-scan 3-min polling window.
+// ---------------------------------------------------------------------------
+
+async function kvGetJson(kv, key) {
+  if (!kv) return null;
+  const raw = await kv.get(key, { type: 'json' });
+  return raw ?? null;
+}
+
+async function kvPutJson(kv, key, value, ttlSeconds) {
+  if (!kv) throw new Error('KV namespace not bound (HOSTED_SCANS)');
+  await kv.put(key, JSON.stringify(value), { expirationTtl: Math.max(60, ttlSeconds) });
 }
 
 /**
@@ -262,6 +304,31 @@ function base64UrlEncode(input) {
   return btoa(binary).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
 }
 
+/**
+ * Encode raw bytes as standard (non-URL-safe) base64 — deliberately NOT
+ * base64UrlEncode above, because the consumer on the other end (the
+ * hosted-scan GHA workflow) decodes with plain `base64 -d`, which expects
+ * `+`/`/`/`=` padding, not the URL-safe alphabet.
+ */
+function bytesToBase64(bytes) {
+  let binary = '';
+  for (let i = 0; i < bytes.length; i++) binary += String.fromCharCode(bytes[i]);
+  return btoa(binary);
+}
+
+/**
+ * gzip-compress `text` and return it as a standard base64 string. Used to
+ * shrink lockfile contents so they fit inside a GitHub repository_dispatch
+ * client_payload, which has a hard 65 KB cap — see HOSTED_SCAN_MAX_COMPRESSED_BYTES.
+ * CompressionStream is a Workers built-in (no dependency needed).
+ */
+async function compressAndBase64(text) {
+  const inputBytes = new TextEncoder().encode(text);
+  const compressedStream = new Blob([inputBytes]).stream().pipeThrough(new CompressionStream('gzip'));
+  const compressedBuffer = await new Response(compressedStream).arrayBuffer();
+  return bytesToBase64(new Uint8Array(compressedBuffer));
+}
+
 async function mintAppJwt(env) {
   const now = Math.floor(Date.now() / 1000);
   const header = { alg: 'RS256', typ: 'JWT' };
@@ -372,6 +439,32 @@ async function isReplay(deliveryId) {
   const seen = await cacheGetJson('delivery', deliveryId);
   if (seen) return true;
   await cachePutJson('delivery', deliveryId, { seen: true }, REPLAY_TTL_SECONDS);
+  return false;
+}
+
+// ---------------------------------------------------------------------------
+// Hosted-scan rate limiter — rolling 60s window, 5 requests / IP. Separate
+// bucket ("hosted-ratelimit") and separate key space (client IP, not
+// installation_id) from the webhook rate limiter above — the two endpoints
+// have different trust boundaries and callers, so sharing a bucket would
+// let hosted-scan traffic and webhook traffic quietly interfere.
+// ---------------------------------------------------------------------------
+
+async function isHostedScanRateLimited(ip) {
+  const bucketKey = String(ip);
+  const now = Date.now();
+  const windowMs = HOSTED_SCAN_RATE_LIMIT_WINDOW_SECONDS * 1000;
+
+  const existing = (await cacheGetJson('hosted-ratelimit', bucketKey)) || [];
+  const pruned = existing.filter((ts) => now - ts < windowMs);
+
+  if (pruned.length >= HOSTED_SCAN_RATE_LIMIT_PER_MINUTE) {
+    await cachePutJson('hosted-ratelimit', bucketKey, pruned, HOSTED_SCAN_RATE_LIMIT_WINDOW_SECONDS + 5);
+    return true;
+  }
+
+  pruned.push(now);
+  await cachePutJson('hosted-ratelimit', bucketKey, pruned, HOSTED_SCAN_RATE_LIMIT_WINDOW_SECONDS + 5);
   return false;
 }
 
@@ -645,6 +738,239 @@ async function handleResult(request, env) {
 }
 
 // ---------------------------------------------------------------------------
+// POST /scan — public hosted-scan entry point.
+//
+// Unlike /webhook, this doesn't require a GitHub App install: it's the
+// "shape B" path where the caller hands us lockfile content directly and we
+// dispatch to a workflow on a repo WE control (vetlock-web-scans), not the
+// caller's own repo. That's why it needs its own rate limiter (keyed on IP,
+// not installation_id) and its own ingest secret (HOSTED_SCAN_INGEST_SECRET,
+// distinct from RESULT_INGEST_SECRET — see docs/SECURITY.md).
+// ---------------------------------------------------------------------------
+
+function validateHostedScanBody(body) {
+  if (!body || typeof body !== 'object') return false;
+  if (typeof body.lockfile_before !== 'string' || typeof body.lockfile_after !== 'string') return false;
+  if (body.ecosystem !== undefined && body.ecosystem !== 'npm' && body.ecosystem !== 'pypi') return false;
+  return true;
+}
+
+async function handleHostedScanCreate(request, env) {
+  // CF's real-client-IP header. Fall back to 'unknown' rather than throwing
+  // — worst case every IP-less request shares one rate-limit bucket, which
+  // is a availability tradeoff, not a security one (the dispatch itself
+  // still requires a valid HOSTED_SCAN_DISPATCH_TOKEN server-side).
+  const ip = request.headers.get('cf-connecting-ip') || 'unknown';
+
+  if (await isHostedScanRateLimited(ip)) {
+    log('warn', 'scan_rate_limited', { status: 429 });
+    return jsonResponse(429, { error: 'rate limited' });
+  }
+
+  // Enforce the 1 MB total-body cap on the raw bytes, before JSON.parse —
+  // same "check the cheap thing first" shape as the webhook's HMAC-before-parse
+  // ordering, just for a size bound instead of a signature.
+  const rawBody = await request.arrayBuffer();
+  if (rawBody.byteLength > HOSTED_SCAN_MAX_BODY_BYTES) {
+    log('warn', 'scan_body_too_large', { bytes: rawBody.byteLength, status: 413 });
+    return jsonResponse(413, { error: 'request body too large' });
+  }
+
+  let body;
+  try {
+    body = JSON.parse(new TextDecoder().decode(rawBody));
+  } catch {
+    log('warn', 'scan_invalid_json', { status: 400 });
+    return jsonResponse(400, { error: 'invalid json' });
+  }
+
+  if (!validateHostedScanBody(body)) {
+    log('warn', 'scan_malformed_body', { status: 400 });
+    return jsonResponse(400, { error: 'malformed body' });
+  }
+
+  const { lockfile_before, lockfile_after, ecosystem } = body;
+
+  const beforeBytes = new TextEncoder().encode(lockfile_before).length;
+  const afterBytes = new TextEncoder().encode(lockfile_after).length;
+  if (beforeBytes > HOSTED_SCAN_MAX_LOCKFILE_BYTES || afterBytes > HOSTED_SCAN_MAX_LOCKFILE_BYTES) {
+    log('warn', 'scan_lockfile_too_large', {
+      before_bytes: beforeBytes,
+      after_bytes: afterBytes,
+      status: 413,
+    });
+    return jsonResponse(413, { error: 'lockfile too large' });
+  }
+
+  // gzip+base64 BEFORE the dispatch call, not after — GitHub's
+  // repository_dispatch client_payload has a hard 65 KB cap (see
+  // HOSTED_SCAN_MAX_COMPRESSED_BYTES), and checking here means an
+  // over-limit payload never costs us a wasted dispatch call.
+  const [beforeCompressed, afterCompressed] = await Promise.all([
+    compressAndBase64(lockfile_before),
+    compressAndBase64(lockfile_after),
+  ]);
+
+  const compressedTotalBytes = beforeCompressed.length + afterCompressed.length;
+  if (compressedTotalBytes > HOSTED_SCAN_MAX_COMPRESSED_BYTES) {
+    log('warn', 'scan_compressed_too_large', { compressed_bytes: compressedTotalBytes, status: 413 });
+    return jsonResponse(413, { error: 'payload too large after compression' });
+  }
+
+  const scanId = crypto.randomUUID();
+
+  const dispatchResult = await githubRequest(
+    `/repos/${HOSTED_SCAN_DISPATCH_REPO_OWNER}/${HOSTED_SCAN_DISPATCH_REPO_NAME}/dispatches`,
+    {
+      method: 'POST',
+      token: env.HOSTED_SCAN_DISPATCH_TOKEN,
+      body: {
+        event_type: 'hosted-scan',
+        client_payload: {
+          scan_id: scanId,
+          // _b64 suffix matches the workflow env-var name and makes it
+          // obvious at the call site that this is gzip+base64-encoded, not
+          // raw text. See .github/workflows/hosted-scan.yml, "Decode +
+          // decompress lockfiles" step.
+          lockfile_before_b64: beforeCompressed,
+          lockfile_after_b64: afterCompressed,
+          ecosystem: ecosystem || 'npm',
+          ingest_secret: env.HOSTED_SCAN_INGEST_SECRET,
+        },
+      },
+    }
+  );
+
+  if (!dispatchResult.ok) {
+    log('error', 'scan_dispatch_failed', { scan_id: scanId, status: dispatchResult.status });
+    return jsonResponse(502, { error: 'failed to dispatch scan workflow' });
+  }
+
+  await kvPutJson(
+    env.HOSTED_SCANS,
+    scanId,
+    { scan_id: scanId, status: 'queued', queued_at: Date.now() },
+    HOSTED_SCAN_TTL_SECONDS,
+  );
+
+  log('info', 'scan_dispatched', { scan_id: scanId, status: 202 });
+  return jsonResponse(202, { scanId, statusUrl: '/scan/' + scanId });
+}
+
+// ---------------------------------------------------------------------------
+// GET /scan/:scanId — poll a hosted scan's status/result.
+// ---------------------------------------------------------------------------
+
+async function handleHostedScanPoll(scanId, env) {
+  const entry = await kvGetJson(env.HOSTED_SCANS, scanId);
+
+  if (!entry) {
+    log('info', 'scan_poll_not_found', { scan_id: scanId, status: 404 });
+    return jsonResponse(404, { error: 'unknown scan_id' });
+  }
+
+  if (typeof entry.status !== 'string' || typeof entry.queued_at !== 'number') {
+    log('error', 'scan_poll_malformed_entry', { scan_id: scanId, status: 500 });
+    return jsonResponse(500, { error: 'malformed cache entry' });
+  }
+
+  const elapsedMs = Date.now() - entry.queued_at;
+
+  if (entry.status === 'queued' || entry.status === 'running') {
+    return jsonResponse(202, { stage: entry.status, elapsed_ms: elapsedMs });
+  }
+
+  if (entry.status === 'done') {
+    if (typeof entry.verdict !== 'string') {
+      log('error', 'scan_poll_malformed_entry', { scan_id: scanId, status: 500 });
+      return jsonResponse(500, { error: 'malformed cache entry' });
+    }
+    return jsonResponse(200, {
+      verdict: entry.verdict,
+      findings: entry.findings ?? null,
+      elapsed_ms: elapsedMs,
+    });
+  }
+
+  if (entry.status === 'failed') {
+    return jsonResponse(200, { status: 'failed', error: entry.error ?? null, elapsed_ms: elapsedMs });
+  }
+
+  log('error', 'scan_poll_malformed_entry', { scan_id: scanId, status: 500 });
+  return jsonResponse(500, { error: 'malformed cache entry' });
+}
+
+// ---------------------------------------------------------------------------
+// POST /result-scan — internal ingest called by the hosted-scan GHA
+// workflow when a scan finishes. Authenticated with
+// HOSTED_SCAN_INGEST_SECRET — a DIFFERENT secret from RESULT_INGEST_SECRET,
+// which is for the App PR flow's /result endpoint. The two flows have
+// different trust boundaries (App-installed repo vs. our own dispatch
+// target repo) so they don't share a secret.
+// ---------------------------------------------------------------------------
+
+function validateHostedScanResultBody(body) {
+  if (!body || typeof body !== 'object') return false;
+  if (typeof body.scan_id !== 'string' || !/^[a-f0-9-]{16,}$/i.test(body.scan_id)) return false;
+  if (typeof body.verdict !== 'string' || !HOSTED_SCAN_VALID_VERDICTS.has(body.verdict)) return false;
+  return true;
+}
+
+async function handleHostedScanResult(request, env) {
+  const providedSecret = request.headers.get('x-vetlock-hosted-ingest-secret');
+  if (!timingSafeEqualHex(providedSecret || '', env.HOSTED_SCAN_INGEST_SECRET || '')) {
+    log('warn', 'result_scan_secret_mismatch', { status: 401 });
+    return emptyResponse(401);
+  }
+
+  let body;
+  try {
+    body = await request.json();
+  } catch {
+    log('warn', 'result_scan_invalid_json', { status: 400 });
+    return jsonResponse(400, { error: 'invalid json' });
+  }
+
+  if (!validateHostedScanResultBody(body)) {
+    log('warn', 'result_scan_malformed_body', { status: 400 });
+    return jsonResponse(400, { error: 'malformed body' });
+  }
+
+  const { scan_id, verdict, findings, error, elapsed_ms } = body;
+
+  // The entry MUST already exist — minted by handleHostedScanCreate at
+  // dispatch time. This is the guard against forged /result-scan POSTs for
+  // scan_ids we never dispatched: a caller who only knows
+  // HOSTED_SCAN_INGEST_SECRET (shared with every hosted-scan workflow run,
+  // so lower-value than a per-scan token) can't manufacture a "done" result
+  // out of thin air — it has to land on an id our own /scan endpoint issued.
+  const existing = await kvGetJson(env.HOSTED_SCANS, scan_id);
+  if (!existing) {
+    log('warn', 'result_scan_unknown_id', { scan_id, status: 404 });
+    return jsonResponse(404, { error: 'unknown scan_id' });
+  }
+
+  const status = verdict === 'FAILED' ? 'failed' : 'done';
+
+  await kvPutJson(
+    env.HOSTED_SCANS,
+    scan_id,
+    {
+      ...existing,
+      status,
+      verdict,
+      findings: findings ?? null,
+      error: error ?? null,
+      elapsed_ms: elapsed_ms ?? null,
+    },
+    HOSTED_SCAN_TTL_SECONDS,
+  );
+
+  log('info', 'result_scan_updated', { scan_id, status, http_status: 200 });
+  return jsonResponse(200, { updated: true });
+}
+
+// ---------------------------------------------------------------------------
 // /health
 // ---------------------------------------------------------------------------
 
@@ -675,6 +1001,22 @@ export default {
 
       if (request.method === 'POST' && url.pathname === '/result') {
         return await handleResult(request, env);
+      }
+
+      if (request.method === 'POST' && url.pathname === '/scan') {
+        return await handleHostedScanCreate(request, env);
+      }
+
+      if (request.method === 'GET' && url.pathname.startsWith('/scan/')) {
+        const match = url.pathname.match(HOSTED_SCAN_ID_PATTERN);
+        if (!match) {
+          return jsonResponse(400, { error: 'malformed scan_id' });
+        }
+        return await handleHostedScanPoll(match[1], env);
+      }
+
+      if (request.method === 'POST' && url.pathname === '/result-scan') {
+        return await handleHostedScanResult(request, env);
       }
 
       return jsonResponse(404, { error: 'not found' });
