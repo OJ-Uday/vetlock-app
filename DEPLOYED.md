@@ -59,7 +59,7 @@ mocked or run locally.
   workflow in `vetlock-web-scans`
 - Full hosted-scan lifecycle — `POST /scan` → GHA run → `POST /result-scan`
   → `GET /scan/:id` terminal state — proven end-to-end at **t=59s**
-  - Currently returns verdict `"failed"`, because the `vetlock` npm package
+  - Currently returns verdict `"failed"`, because the `@oj-uday/vetlock` npm package
     isn't published yet (tracked in `vetlock`'s own TODO, not this repo's).
     The plumbing is proven; the payload is a placeholder until that lands.
 - CSRF protection: `POST /result-scan` without the ingest secret → `401`
