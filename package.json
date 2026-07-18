@@ -7,6 +7,7 @@
   "scripts": {
     "dev": "cd worker && wrangler dev",
     "deploy": "cd worker && wrangler deploy",
+    "test:unit": "node --test worker/worker.test.mjs",
     "test": "cd worker && wrangler dev --local &  sleep 3 && bash smoke/smoke.sh; kill %1",
     "smoke": "bash smoke/smoke.sh"
   },

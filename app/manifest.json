@@ -3,11 +3,11 @@
   "description": "Behavioral supply-chain diff for npm and PyPI. What does this dependency update DO now that it didn't before?",
   "url": "https://github.com/OJ-Uday/vetlock",
   "hook_attributes": {
-    "url": "https://app.vetlock.dev/webhook",
+    "url": "https://vetlock-app.oj-uday.workers.dev/webhook",
     "active": true
   },
-  "redirect_url": "https://app.vetlock.dev/callback",
-  "setup_url": "https://app.vetlock.dev/setup",
+  "redirect_url": "https://vetlock-app.oj-uday.workers.dev/callback",
+  "setup_url": "https://vetlock-app.oj-uday.workers.dev/setup",
   "setup_on_update": true,
   "public": true,
   "default_events": [

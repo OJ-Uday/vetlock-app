@@ -16,6 +16,8 @@ jobs:
   scan:
     runs-on: ubuntu-latest
     timeout-minutes: 5
+    env:
+      VETLOCK_RESULT_URL: https://vetlock-app.oj-uday.workers.dev/result
     steps:
       # 1. Pull the client_payload fields we need into env. The App's dispatch
       #    supplies all of these — never omit any; the /result POST at the end
@@ -50,7 +52,7 @@ jobs:
           done
       # 6. vetlock needs a Node runtime.
       - uses: actions/setup-node@v4
-        with: { node-version: 20 }
+        with: { node-version: 22 }
       # 7. `|| true`: vetlock exits non-zero on WARN/BLOCK by design; we still
       #    want the JSON it wrote before exiting.
       - name: Run vetlock diff
@@ -73,7 +75,7 @@ jobs:
             '{ title: $t, summary_markdown: $s, pr_comment_markdown: $pr }')
           BODY=$(jq -n --arg tok "$SCAN_TOKEN" --arg v "$VERDICT" --argjson sum "$SUMMARY_JSON" \
                        '{ scan_token: $tok, verdict: $v, findings_summary: $sum }')
-          curl -sS -X POST https://app.vetlock.dev/result \
+          curl --fail-with-body --retry 3 --retry-all-errors -sS -X POST "$VETLOCK_RESULT_URL" \
             -H "content-type: application/json" \
             -H "x-vetlock-ingest-secret: ${{ secrets.VETLOCK_INGEST_SECRET }}" \
             -d "$BODY"
