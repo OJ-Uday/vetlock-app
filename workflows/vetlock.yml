@@ -56,7 +56,7 @@ jobs:
       # 7. `|| true`: vetlock exits non-zero on WARN/BLOCK by design; we still
       #    want the JSON it wrote before exiting.
       - name: Run vetlock diff
-        run: npx --yes vetlock@latest diff "$BASE_LOCKFILE" "$HEAD_LOCKFILE" --json > /tmp/result.json || true
+        run: npx --yes @oj-uday/vetlock@latest diff "$BASE_LOCKFILE" "$HEAD_LOCKFILE" --json > /tmp/result.json || true
       # 8. Pull verdict + top-5 findings out of the JSON via jq.
       - name: Extract verdict and findings
         run: |

@@ -7,7 +7,7 @@ gets automatic PR checks — no per-repo Action YAML to write or maintain, no
 CI minutes billed to our infrastructure, and no code of ours ever touches
 the packages being analyzed. The scan itself runs on the user's own GitHub
 Actions runner, in the user's own account, using the same open-source
-detection engine that powers `npx vetlock` locally. This repo is the thin
+detection engine that powers `npx @oj-uday/vetlock` locally. This repo is the thin
 routing layer that makes that one-click experience possible — it is
 deliberately *not* where the detection logic lives (see "Why this shape"
 below, and [vetlock's ADR 0006](https://github.com/OJ-Uday/vetlock/blob/main/docs/adr/0006-open-core-boundary.md)).
@@ -45,7 +45,8 @@ test corpus, that's all in the core repo: **https://github.com/OJ-Uday/vetlock**
                               │                          │
                               │  - checkout base SHA     │
                               │  - checkout head SHA      │
-                              │  - npx vetlock diff       │
+                              │  - npx @oj-uday/vetlock   │
+                              │    diff                   │
                               │    lockfile.base.json    │
                               │    lockfile.head.json    │
                               └────────────┬─────────────┘
@@ -89,7 +90,7 @@ happens on infrastructure we don't own, pay for, or have access to.
   says the analyzer never runs code from an analyzed package — it reads
   lockfiles and tarball contents as text/AST, never as executable input.
   That invariant lives in vetlock's core and is untouched by this repo;
-  `npx vetlock diff` on the user's runner is the exact same code path as
+  `npx @oj-uday/vetlock diff` on the user's runner is the exact same code path as
   the CLI, run against the exact same restriction.
 
 ## Install
@@ -108,7 +109,7 @@ vetlock check.
 |---|---|
 | `worker/` | The Cloudflare Worker: webhook receiver, HMAC verification, check-run lifecycle, result ingest endpoint. |
 | `app/` | The GitHub App manifest and any App-level metadata (permissions, event subscriptions, setup URL). |
-| `workflows/` | The reusable workflow / composite action users add to their own repos to run `npx vetlock diff` and report back. |
+| `workflows/` | The reusable workflow / composite action users add to their own repos to run `npx @oj-uday/vetlock diff` and report back. |
 | `docs/` | Architecture, security, and threat-model documentation for this repo specifically (see [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) and [`docs/SECURITY.md`](docs/SECURITY.md)). |
 
 ## Deploy the CF Worker

@@ -32,7 +32,7 @@ side channel.
 
 - **Secrets.** The App has no `secrets` permission. It cannot read, list, or
   set repository/org/environment secrets. It never sees the values of any
-  secret the user's workflow uses to run `npx vetlock diff`.
+  secret the user's workflow uses to run `npx @oj-uday/vetlock diff`.
 - **Private keys.** The App's own private key (used to mint installation
   tokens) lives only in the Worker's encrypted secret store
   (`GITHUB_APP_PRIVATE_KEY`, set via `wrangler secret put`). It is never
@@ -65,7 +65,7 @@ side channel.
 - **NEVER-EXECUTE holds ([vetlock ADR 0005](https://github.com/OJ-Uday/vetlock/blob/main/docs/adr/0005-never-execute.md)).**
   No scan artifact — tarball, extracted file, lockfile content — is ever run
   in this repo's control plane (the Worker). All scanning happens inside
-  `npx vetlock diff`, executing on the user's own GitHub Actions runner,
+  `npx @oj-uday/vetlock diff`, executing on the user's own GitHub Actions runner,
   which GitHub provisions as an isolated, ephemeral Ubuntu VM per job and
   tears down when the job ends. The Worker itself never parses a lockfile,
   never fetches a tarball, and never runs a subprocess against untrusted

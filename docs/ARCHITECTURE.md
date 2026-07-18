@@ -66,8 +66,9 @@ behavior yet — nothing happens until a PR touches a lockfile.
    and destroys when the job ends.
 2. The workflow checks out the repo twice: once at the PR's **base** SHA,
    once at the **head** SHA (the two commits vetlock diffs between).
-3. It runs `npx vetlock diff <base-lockfile> <head-lockfile> --json` — the
-   exact same OSS code path a local `npx vetlock` invocation uses. No code
+3. It runs `npx @oj-uday/vetlock diff <base-lockfile> <head-lockfile> --json` —
+   the exact same OSS code path a local `npx @oj-uday/vetlock` invocation
+   uses. No code
    in this repo re-implements or forks any detection logic
    ([ADR 0006](https://github.com/OJ-Uday/vetlock/blob/main/docs/adr/0006-open-core-boundary.md)).
    NEVER-EXECUTE holds here exactly as it does locally: vetlock parses and
@@ -152,7 +153,7 @@ here for the sequence view:
 
 The [`vetlock-web-scans`](https://github.com/OJ-Uday/vetlock-web-scans) repo
 implements the same shape — webhook/dispatch → ephemeral GHA runner →
-`npx vetlock diff` → result written back — for a different front door: the
+`npx @oj-uday/vetlock diff` → result written back — for a different front door: the
 public lockfile-paste demo at oj-uday.github.io, instead of a GitHub App
 listening for PR events. Comparing the two is a useful sanity check that
 the "ephemeral compute we don't own, cheap router we do" shape generalizes:
@@ -169,7 +170,7 @@ the "ephemeral compute we don't own, cheap router we do" shape generalizes:
 
 Repeated from the [README](../README.md#cost-curve) for convenience: this
 repo's cost is a function of **webhook and dispatch volume**, not scan
-volume or scan duration, because the compute-heavy `npx vetlock diff` step
+volume or scan duration, because the compute-heavy `npx @oj-uday/vetlock diff` step
 never runs on infrastructure we operate.
 
 | Load | Where the cost lands | Approx. cost to us/mo |

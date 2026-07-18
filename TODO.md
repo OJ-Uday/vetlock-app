@@ -5,7 +5,7 @@
       `.github/workflows/vetlock.yml` (see `workflows/vetlock.yml` in this
       repo), set the `VETLOCK_INGEST_SECRET` repo secret, open a PR, watch
       the check-run land. This is the P6 done-gate from the original packet.
-- [ ] Once the `vetlock` npm package is published (blocked in the `vetlock`
+- [ ] Once the `@oj-uday/vetlock` npm package is published (blocked in the `vetlock`
       repo's own TODO), the hosted-scan API will start returning real
       verdicts instead of `"failed"`.
 - [ ] Custom domain: `app.vetlock.dev` — needs the domain registered first
