@@ -517,6 +517,7 @@ async function handleWebhook(request, env) {
   const base_sha = body?.pull_request?.base?.sha;
   const head_sha = body?.pull_request?.head?.sha;
   const installation_id = body?.installation?.id;
+  const default_branch = body?.repository?.default_branch || 'main';
   const delivery_id = request.headers.get('x-github-delivery');
 
   if (!owner || !repo || !pr_number || !base_sha || !head_sha || !installation_id || !delivery_id) {
@@ -539,6 +540,57 @@ async function handleWebhook(request, env) {
   } catch (err) {
     log('error', 'webhook_token_mint_error', { owner, repo, pr_number, status: 502 });
     return jsonResponse(502, { error: 'failed to mint installation token' });
+  }
+
+  // repository_dispatch returns 204 even when the default branch has no
+  // workflow listening for the event. Preflight the required workflow so a
+  // newly-installed App never leaves a check-run permanently in_progress.
+  const workflowPath = '.github/workflows/vetlock.yml';
+  const workflowResult = await githubRequest(
+    `/repos/${owner}/${repo}/contents/${workflowPath}?ref=${encodeURIComponent(default_branch)}`,
+    { method: 'GET', token: installationToken.token },
+  );
+
+  if (!workflowResult.ok) {
+    if (workflowResult.status !== 404) {
+      log('error', 'webhook_workflow_preflight_failed', {
+        owner,
+        repo,
+        pr_number,
+        status: workflowResult.status,
+      });
+      return jsonResponse(502, { error: 'failed to verify vetlock workflow' });
+    }
+
+    const setupCheck = await githubRequest(`/repos/${owner}/${repo}/check-runs`, {
+      method: 'POST',
+      token: installationToken.token,
+      body: {
+        name: 'vetlock',
+        head_sha,
+        status: 'completed',
+        conclusion: 'neutral',
+        details_url: 'https://github.com/OJ-Uday/vetlock-app/blob/main/workflows/README.md',
+        output: {
+          title: 'Vetlock setup required',
+          summary:
+            'Add `.github/workflows/vetlock.yml` to the repository default branch, then synchronize this pull request to run the scan.',
+        },
+      },
+    });
+
+    if (!setupCheck.ok) {
+      log('error', 'webhook_setup_check_create_failed', {
+        owner,
+        repo,
+        pr_number,
+        status: setupCheck.status,
+      });
+      return jsonResponse(502, { error: 'failed to create setup-required check' });
+    }
+
+    log('info', 'webhook_workflow_missing', { owner, repo, pr_number, status: 202 });
+    return jsonResponse(202, { dispatched: false, setup_required: true });
   }
 
   // Create the check-run FIRST so we have its id to bind into the
@@ -608,6 +660,27 @@ async function handleWebhook(request, env) {
     // so nothing will legitimately consume it. Leaving it in cache would
     // widen the /result forgery window for the full TTL.
     await cacheDelete('scan', scanToken);
+    const closeResult = await githubRequest(`/repos/${owner}/${repo}/check-runs/${checkRunId}`, {
+      method: 'PATCH',
+      token: installationToken.token,
+      body: {
+        status: 'completed',
+        conclusion: 'failure',
+        output: {
+          title: 'Vetlock scan dispatch failed',
+          summary: `GitHub rejected the vetlock-scan dispatch (HTTP ${dispatchResult.status}). Retry the check after verifying the workflow and App permissions.`,
+        },
+      },
+    });
+    if (!closeResult.ok) {
+      log('error', 'webhook_dispatch_check_close_failed', {
+        owner,
+        repo,
+        pr_number,
+        check_run_id: checkRunId,
+        status: closeResult.status,
+      });
+    }
     return jsonResponse(502, { error: 'failed to dispatch workflow' });
   }
 

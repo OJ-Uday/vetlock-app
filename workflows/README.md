@@ -33,7 +33,8 @@ sees a `pull_request` that touches a lockfile; you don't call it directly.
 
 ### Required secret
 
-The workflow posts its findings back to `https://app.vetlock.dev/result`,
+The workflow posts its findings back to
+`https://vetlock-app.oj-uday.workers.dev/result`,
 authenticated with a shared secret + a per-scan single-use `scan_token`
 the App issues at dispatch time. You must add the shared secret to your
 repo (or org) secrets:
